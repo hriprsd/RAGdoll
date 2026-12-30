@@ -463,6 +463,17 @@ class TestMigration:
             stores = list(pool.map(open_store, range(8)))
         self._assert_migrated(stores[0])
 
+    def test_new_db_opened_from_several_places_at_once(self, tmp_path):
+        for attempt in range(10):
+            ready = threading.Barrier(8)
+
+            def open_store(_):
+                ready.wait()
+                return VectorStore(tmp_path / f"{attempt}.db")
+
+            with ThreadPoolExecutor(8) as pool:
+                assert len(list(pool.map(open_store, range(8)))) == 8
+
     def test_opening_a_current_db_scans_nothing(self, store, monkeypatch):
         store.upsert([_row("/x/a.py")])
         ran: list[str] = []

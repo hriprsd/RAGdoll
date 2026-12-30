@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -142,14 +143,14 @@ class VectorStore:
         sqlite_vec.load(con)
         con.enable_load_extension(False)
         con.row_factory = sqlite3.Row
-        # Keep FTS and vec tables in sync with main table on cascade
-        con.execute("PRAGMA journal_mode=WAL")
-        con.execute("PRAGMA foreign_keys=ON")
         con.execute(f"PRAGMA busy_timeout={wait_ms}")
+        # Keep FTS and vec tables in sync with main table on cascade
+        con.execute("PRAGMA foreign_keys=ON")
         # vec0 packs 1024 vectors into one 3 MB value. The default cache of 2 MB
         # cannot hold that, so every vector read or written by id would load it anew.
         con.execute("PRAGMA cache_size=-8192")
         try:
+            self._use_wal(con, wait_ms)
             if write:
                 con.execute("BEGIN IMMEDIATE")
             yield con
@@ -159,6 +160,20 @@ class VectorStore:
             raise
         finally:
             con.close()
+
+    @staticmethod
+    def _use_wal(con: sqlite3.Connection, wait_ms: int) -> None:
+        """Switch to WAL. SQLite can report "locked" here at once, whatever the busy
+        timeout is, when another process is opening the same new DB."""
+        deadline = time.monotonic() + wait_ms / 1000
+        while True:
+            try:
+                con.execute("PRAGMA journal_mode=WAL")
+                return
+            except sqlite3.OperationalError as e:
+                if "locked" not in str(e) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
 
     # ------------------------------------------------------------------
     # Schema
