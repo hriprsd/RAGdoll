@@ -147,6 +147,7 @@ if [[ -f "$HOOK_REGISTRY" ]]; then
         if [[ -d "$repo_path/.git/hooks" ]]; then
             _remove_hook_if_ours "$repo_path/.git/hooks/post-checkout"
             _remove_hook_if_ours "$repo_path/.git/hooks/post-merge"
+            _remove_hook_if_ours "$repo_path/.git/hooks/post-rewrite"
         fi
     done < "$HOOK_REGISTRY"
     rm -f "$HOOK_REGISTRY"
@@ -157,11 +158,17 @@ if command -v git &>/dev/null && git -C "$(pwd)" rev-parse --git-dir &>/dev/null
     GIT_DIR="$(git -C "$(pwd)" rev-parse --git-dir)"
     _remove_hook_if_ours "$GIT_DIR/hooks/post-checkout"
     _remove_hook_if_ours "$GIT_DIR/hooks/post-merge"
+    _remove_hook_if_ours "$GIT_DIR/hooks/post-rewrite"
 fi
 
 if [[ $HOOKS_REMOVED -eq 0 ]]; then
     skip "no RAGdoll git hooks found"
 fi
+
+# =============================================================================
+section "Removing the Claude Code and Cursor setup"
+# =============================================================================
+bash "$SCRIPT_DIR/agents.sh" uninstall
 
 # =============================================================================
 section "Removing wrapper binary"

@@ -292,13 +292,15 @@ def _canonical_path(p: Path) -> Path:
 
 
 def repo_filter(repo: Optional[str]) -> Optional[str]:
-    """Turn a repo as typed (`.`, `~/x`, trailing slash) into the form stored in the DB."""
+    """Turn a repo as typed (`.`, `~/x`, trailing slash, a folder in it) into the form stored in the DB."""
     if not repo:
         return None
     if repo == MEMORY_REPO:
         return repo
     p = Path(repo).expanduser()
-    return str(_canonical_path(p)) if p.exists() else str(p)
+    if not p.is_dir():
+        return str(p)
+    return _find_repo_root(_canonical_path(p))
 
 
 @lru_cache(maxsize=128)

@@ -61,7 +61,7 @@ $env:USERPROFILE\.ragdoll\venv\Scripts\ragdoll.exe --help
 ./scripts/uninstall.sh --yes  # no prompts, keeps your index
 ```
 
-Also removes RAGdoll's git hooks, launchd agent and `PATH` entry. Anything else in those files is left alone.
+Also removes RAGdoll's git hooks, launchd agent, `PATH` entry, and Claude Code and Cursor setup. Anything else in those files is left alone.
 
 </details>
 
@@ -109,7 +109,7 @@ ragdoll serve --watch ~/my-project     # update on save
 ragdoll search "how do we handle rate limiting"     # hybrid: meaning + keywords (default)
 ragdoll search "handleRateLimit" --mode bm25        # exact names and error strings
 ragdoll search "auth flow" --mode vector            # meaning only
-ragdoll search "JWT" --repo ~/my-project --top-k 5  # one repo
+ragdoll search "JWT" --repo . --top-k 5             # only the repo you're in
 ```
 
 ### Pack context for an LLM
@@ -127,7 +127,15 @@ It listens on `127.0.0.1:7474` with no authentication, so skip it on shared mach
 
 ## Connect your editor
 
-RAGdoll is an MCP server. Add this to `.cursor/mcp.json` for **Cursor**, or `.mcp.json` in your project for **Claude Code**:
+**Claude Code and Cursor:** the installer offers to add a short rule, so the assistant knows when to search, and a skill with the full reference. To do it later:
+
+```bash
+bash scripts/agents.sh install      # or: uninstall
+```
+
+In `~/.claude/CLAUDE.md` it only touches its own marked block. This is all you need if your assistant can run shell commands.
+
+**As an MCP server:** RAGdoll also works as an MCP tool. Add this to `.cursor/mcp.json` for **Cursor**, or `.mcp.json` in your project for **Claude Code**:
 
 ```json
 {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import git
 import pytest
 from typer.testing import CliRunner
 
@@ -72,6 +73,14 @@ def test_repo_filter_accepts_how_people_type_paths(tmp_path, monkeypatch):
     assert repo_filter("") is None
     assert repo_filter("/deleted/repo/") == "/deleted/repo"
     assert repo_filter("ragdoll://memory") == "ragdoll://memory"
+
+
+def test_repo_filter_finds_the_repo_from_a_folder_in_it(tmp_path, monkeypatch):
+    sub = tmp_path / "proj" / "src" / "deep"
+    sub.mkdir(parents=True)
+    git.Repo.init(tmp_path / "proj")
+    monkeypatch.chdir(sub)
+    assert repo_filter(".") == str((tmp_path / "proj").resolve())
 
 
 @pytest.mark.parametrize("command", ["search", "context"])

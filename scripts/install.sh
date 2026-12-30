@@ -13,12 +13,15 @@ lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 
 # Non-interactive opt-in: --yes (or $RAGDOLL_YES=1) answers "y" to every prompt.
 ASSUME_YES=0
+AGENTS=1
 for arg in "$@"; do
     case "$arg" in
         -y|--yes) ASSUME_YES=1 ;;
+        --no-agents) AGENTS=0 ;;
         -h|--help)
-            echo "Usage: install.sh [--yes]"
-            echo "  --yes    Answer 'y' to every prompt (safe default branches)"
+            echo "Usage: install.sh [--yes] [--no-agents]"
+            echo "  --yes        Answer 'y' to every prompt (safe default branches)"
+            echo "  --no-agents  Don't add the ragdoll rule and skill to Claude Code and Cursor"
             exit 0
             ;;
     esac
@@ -197,8 +200,11 @@ VENV_PYTHON="$VENV_BIN/python"
 VENV_PIP="$VENV_BIN/pip"
 
 log "Upgrading pip inside venv..."
-"$VENV_PYTHON" -m pip install --upgrade pip --quiet
-success "pip upgraded"
+if "$VENV_PYTHON" -m pip install --upgrade pip --quiet 2>/dev/null; then
+    success "pip upgraded"
+else
+    warn "Could not upgrade pip, using the version that came with Python"
+fi
 
 # =============================================================================
 section "Installing RAGdoll"
@@ -470,6 +476,22 @@ if command -v git &>/dev/null && git -C "$(pwd)" rev-parse --git-dir &>/dev/null
     fi
 else
     log "Not inside a git repo — skipping git hooks (run 'ragdoll hooks install <repo>' later)"
+fi
+
+# =============================================================================
+section "Optional: set up Claude Code and Cursor"
+# =============================================================================
+
+if [[ $AGENTS -eq 1 ]] && { [[ -d "$HOME/.claude" ]] || [[ -d "$HOME/.cursor" ]]; }; then
+    ask "Teach Claude Code and Cursor to use ragdoll? (adds a short rule and a skill) [y/N]" doagents
+    [[ "$(lower "$doagents")" == "y" ]] || AGENTS=0
+else
+    AGENTS=0
+fi
+if [[ $AGENTS -eq 1 ]]; then
+    bash "$SCRIPT_DIR/agents.sh" install
+else
+    log "Skipped. To do it later: bash scripts/agents.sh install"
 fi
 
 # =============================================================================

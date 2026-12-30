@@ -29,8 +29,8 @@ ragdoll mcp    →  MCP stdio server (for Claude Code + Cursor)
 - `ragdoll/store.py` — SQLite + sqlite-vec + FTS5 vector store, hybrid search, memory notes, model tracking, FTS schema migration
 - `ragdoll/search.py` — pure utilities: vector packing, FTS query sanitization, Reciprocal Rank Fusion
 - `ragdoll/embedder.py` — FastEmbed ONNX wrapper, lazy model loading, dimension validation, LRU query cache
-- `ragdoll/chunker.py` — AST-aware Python chunking, regex-based TS/JS/Go, markdown splitter, binary/secret detection
-- `ragdoll/indexer.py` — per-chunk incremental indexing with content-anchored vector reuse (insertion-at-top doesn't re-embed)
+- `ragdoll/chunker.py` — AST-aware Python chunking, regex-based TS/JS/Go/Rust, markdown splitter, binary/secret detection (likely secrets are indexed only if git tracks them)
+- `ragdoll/indexer.py` — per-chunk incremental indexing with content-anchored vector reuse (insertion-at-top doesn't re-embed), removes rows of deleted or ignored files, embeds chunks that lost their vector, index and search locks, `repo_filter` for `--repo` values
 - `ragdoll/watcher.py` — debounced filesystem event handler
 - `ragdoll/api.py` — FastAPI routes (search, index, status, OpenAI-compatible embeddings)
 - `ragdoll/mcp_server.py` — MCP stdio adapter for Claude Code / Cursor (direct store access, no daemon hop)
@@ -51,6 +51,9 @@ ragdoll hooks install ~/ground/projects/RAGdoll
 
 # Optional: start daemon for live MCP with Claude Code / Cursor
 ragdoll serve --watch ~/ground/projects
+
+# Run the tests (fake embedder, no model download)
+pytest
 ```
 
 ## Conventions
@@ -59,5 +62,6 @@ ragdoll serve --watch ~/ground/projects
 - No cloud calls anywhere — everything runs offline
 - FastEmbed (ONNX) for embeddings — no PyTorch dependency
 - Don't index: .env files, secrets, node_modules, .git, build artifacts, binaries, files >1 MB
-- Chunking: AST-aware (Python), regex-based (TS/JS, Go), heading-based (Markdown), line-window fallback
+- Chunking: AST-aware (Python), regex-based (TS/JS, Go, Rust), heading-based (Markdown), line-window fallback
 - Hybrid search by default (BM25 + vector via RRF), with vector-only and BM25-only modes
+- A repo filter belongs inside the search query. Filtering the global top results loses small repos
