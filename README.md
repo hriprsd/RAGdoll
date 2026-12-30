@@ -101,7 +101,7 @@ $env:USERPROFILE\.ragdoll\venv\Scripts\ragdoll.exe --help
 
 The uninstaller will:
 - Stop and remove the launchd agent (if `ragdoll autostart install` was ever run)
-- Walk `~/.ragdoll/hook_registry` and clean RAGdoll blocks from every repo's `.git/hooks/post-checkout` + `post-merge` (preserving any user content in those files)
+- Walk `~/.ragdoll/hook_registry` and clean RAGdoll blocks from every repo's `.git/hooks/post-checkout`, `post-merge` and `post-rewrite` (preserving any user content in those files)
 - Remove the wrapper binary, venv, log directory, and bookkeeping files
 - Optionally delete the index DB (default: keep)
 - Strip the `# >>> ragdoll install` block from your shell rc
@@ -235,6 +235,9 @@ ragdoll forget ~/old-project/file.py  # remove one file
 ragdoll forget abc123def456           # remove a memory note by ID
 ```
 
+You rarely need this for ordinary changes: `ragdoll index <repo>` also removes files
+that were deleted, emptied, or are now skipped.
+
 ### Per-project exclusions (`.ragdollignore`)
 
 Drop a `.ragdollignore` in any directory (same syntax as `.gitignore`):
@@ -252,7 +255,7 @@ RAGdoll walks up from each file to find the nearest `.ragdollignore` and applies
 ### Auto-index via git hooks
 
 ```bash
-ragdoll hooks install     # post-checkout + post-merge in current repo
+ragdoll hooks install     # post-checkout, post-merge, post-rewrite
 ragdoll hooks uninstall
 ```
 
@@ -338,7 +341,8 @@ RAGdoll will never index:
 
 | Category | Examples |
 |---|---|
-| **Secrets** | `.env`, `*.pem`, `*.key`, `id_rsa`, `credentials.json`, `*.keystore` |
+| **Secrets** | `.env`, `*.pem`, `*.key`, `id_rsa`, `credentials.json`, `*.keystore`, Terraform state (`*.tfstate`) |
+| **Uncommitted secrets** | Files that often hold secrets, such as `*.tfvars`, `*secret*.yaml`, `*credential*.json`, `*.env` and `kubeconfig`, are indexed only when git tracks them. Committed config stays searchable, local copies stay out. Uncommitted edits to a tracked file are still indexed |
 | **Directories** | `node_modules/`, `.git/`, `__pycache__/`, `dist/`, `build/`, `.venv/` |
 | **Generated** | `*.lock`, `*.min.js`, `*.min.css`, `*.map`, `*.bundle.js` |
 | **Binary** | `*.wasm`, `*.so`, `*.exe`, `*.dll`, plus null-byte detection on unknown files |
@@ -371,7 +375,7 @@ RAGdoll is designed to run on developer laptops (8-32 GB RAM) without choking yo
 |---|---|
 | **Adaptive batch size** | Detects system RAM and picks batch size accordingly: 16 (<=8 GB), 32 (8-16 GB), 64 (16-32 GB), 128 (32+ GB). Override with `RAGDOLL_BATCH_SIZE=N` |
 | **Thread cap** | ONNX threads capped at half your CPU cores (min 2), preventing thrash when multiple processes run. Override with `RAGDOLL_THREADS=N` |
-| **Single-inference lock** | File lock at `~/.ragdoll/.index.lock` ensures only one ragdoll process runs ONNX inference at a time - now covering **search and context**, not just index. A second process prints a one-line notice, waits up to `RAGDOLL_LOCK_TIMEOUT` seconds (default 120), then **fails fast** with a clear message instead of blocking silently or loading a second ~500 MB model |
+| **Single-inference lock** | File lock at `~/.ragdoll/.index.lock` ensures only one `ragdoll index` runs ONNX inference at a time. `search`, `context` and `explain` share a second lock, so you can search while an index is running and at most two models are ever loaded. A process that has to wait prints a one-line notice, waits up to `RAGDOLL_LOCK_TIMEOUT` seconds (default 120), then **fails fast** with a clear message instead of blocking silently or loading a second ~500 MB model |
 | **Warm daemon reuse** | When `ragdoll serve` is running, `ragdoll search` / `ragdoll context` route to its already-loaded model over HTTP, skipping the cold load entirely (and never holding two models in RAM) |
 | **Model unload** | ONNX model and C-level buffers are explicitly released after indexing completes, instead of holding memory until process exit |
 | **Sequence-length cap** | Chunks are truncated to `RAGDOLL_MAX_EMBED_CHARS` (default 2048) *for embedding only* - the full text is still stored and keyword-searchable. Attention is O(seq^2), so an uncapped dense chunk could tokenize to ~8000 tokens and needed ~12 GB alone; this cap keeps a large-repo index bounded (~2.5 GB peak). Raise it on a high-memory machine for better long-chunk recall |
@@ -386,10 +390,11 @@ Run `ragdoll status` to see your detected configuration (accelerator, threads, b
 
 ## Troubleshooting
 
-Run `ragdoll doctor` first. It covers DB readability, FTS schema version, embedding model loadability, daemon port, launchd agent status, free disk space, embedding-dim mismatch, partial indexes (files with incomplete chunks), **unindexed files** (whole files on disk missing from the index, e.g. from a killed run), and deleted files.
+Run `ragdoll doctor` first. It covers DB readability, FTS schema version, embedding model loadability, daemon port, launchd agent status, free disk space, embedding-dim mismatch, partial indexes (files with incomplete chunks), **unindexed files** (whole files on disk missing from the index, e.g. from a killed run), deleted files, and chunks that have no vector and so can't be found by meaning.
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
+| Search by meaning misses code that keyword search finds | Chunks lost their vectors, usually in an old schema upgrade | `ragdoll doctor` lists them under "Missing vectors", `ragdoll index <repo>` embeds them |
 | `ragdoll search` blocks for minutes on first run | Model download (~200 MB) from Hugging Face | One-time. Or prefetch with `python -c "from ragdoll.embedder import Embedder; Embedder()._load_model()"` |
 | Watcher sees no events for files in `~/Documents` / `~/Desktop` / iCloud Drive | macOS Full Disk Access not granted | System Settings → Privacy & Security → Full Disk Access → add Terminal (and `ragdoll` if running via launchd) |
 | `OSError: [Errno 48] Address already in use` on `ragdoll serve` | Port 7474 taken | `ragdoll serve --port 7475` or kill the other process |
@@ -399,9 +404,9 @@ Run `ragdoll doctor` first. It covers DB readability, FTS schema version, embedd
 | Pip install fails on `fastembed` / `onnxruntime` | Old pip or unsupported arch | Inside the venv: `pip install --upgrade pip`, then re-run `install.sh` |
 | Hugging Face download fails behind corporate proxy | TLS interception or blocked CDN | Set `HF_HUB_OFFLINE=1` and pre-stage the model files under `~/.cache/fastembed/` |
 | `ragdoll doctor` reports FTS schema mismatch | Upgraded RAGdoll across an FTS schema bump | Open the DB once with any RAGdoll command, auto-migration runs on connect |
-| Want a clean rebuild | Index drifted from disk after a long sleep or mass file moves | `ragdoll reindex` |
+| Want a clean rebuild | Index drifted from disk after a long sleep or mass file moves | `ragdoll reindex`. It overwrites in place, so stopping it early loses nothing |
 | `ragdoll doctor` reports partial indexes | Index process was killed mid-run (OOM, Ctrl+C, laptop sleep) | `ragdoll index <repo>` -- re-indexing auto-repairs incomplete files |
-| `ragdoll doctor` reports deleted files | Indexed files were moved or deleted from disk | `ragdoll forget <path>` to clean up, or reindex the repo |
+| `ragdoll doctor` reports deleted files | Indexed files were moved or deleted from disk | `ragdoll index <repo>` cleans them up. Use `ragdoll forget <path>` when the whole repo is gone |
 | Search returns irrelevant results for exact values | Exact terms (port numbers, IDs) need keyword match, but the file may not be indexed | Run `ragdoll doctor` to check for partial indexes, then reindex |
 
 ### Backup

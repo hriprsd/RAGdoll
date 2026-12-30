@@ -12,7 +12,10 @@ Per-project exclusions:
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
+import stat
+import subprocess
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -90,6 +93,7 @@ _SKIP_FILE_PATTERNS: tuple[str, ...] = (
     "*.keystore", "*.jks",
     "credentials.json", "service-account*.json",
     ".aws", ".npmrc", ".pypirc",
+    "*.tfstate", "*.tfstate.*",   # Terraform state stores secrets in plain text
     # Generated / vendored
     "*.lock",
     "*-lock.json", "*-lock.yaml", "*-lock.yml",     # package-lock.json, pnpm-lock.yaml
@@ -113,6 +117,23 @@ _SKIP_FILE_PATTERNS: tuple[str, ...] = (
     "*.zip", "*.tar", "*.gz", "*.bz2", "*.xz", "*.7z",
 )
 
+# Names that often hold secrets but are just as often ordinary config, like a
+# committed dev.tfvars or a Helm secrets.yaml template. These are indexed only
+# when git tracks them: a committed file is already shared, a local one is not.
+_SENSITIVE_NAME = re.compile("|".join(fnmatch.translate(p) for p in (
+    "*.tfvars", "*.tfvars.json", "*.env",
+    "*secret*.yaml", "*secret*.yml", "*secret*.json", "*secret*.toml",
+    "*credential*.yaml", "*credential*.yml", "*credential*.json",
+    "*credential*.toml", "*credential*.csv",
+    "kubeconfig*", "*.kubeconfig",
+)))
+
+# Git sets these inside hooks, where they would point our own git call at the
+# wrong place and make every committed file look untracked.
+_GIT_LOCAL_ENV = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR",
+})
+
 
 @dataclass
 class RawChunk:
@@ -123,10 +144,10 @@ class RawChunk:
 
 
 @lru_cache(maxsize=256)
-def _load_ragdollignore(directory: Path) -> tuple[str, ...]:
+def _load_ragdollignore(directory: Path) -> tuple[Path, tuple[str, ...]]:
     """
     Load and cache .ragdollignore patterns for a directory.
-    Returns a tuple of glob patterns (empty if no file found).
+    Returns (folder of the file, glob patterns), with no patterns if no file is found.
     Walks up to the filesystem root looking for the nearest .ragdollignore.
     """
     current = directory
@@ -140,19 +161,19 @@ def _load_ragdollignore(directory: Path) -> tuple[str, ...]:
                     for line in lines
                     if line.strip() and not line.startswith("#")
                 )
-                return patterns
+                return current, patterns
             except OSError:
-                return ()
+                return current, ()
         parent = current.parent
         if parent == current:   # reached filesystem root
             break
         current = parent
-    return ()
+    return current, ()
 
 
 def _matches_ragdollignore(path: Path) -> bool:
     """Check path against any .ragdollignore found in its directory tree."""
-    patterns = _load_ragdollignore(path.parent)
+    base, patterns = _load_ragdollignore(path.parent)
     if not patterns:
         return False
     name = path.name
@@ -161,10 +182,53 @@ def _matches_ragdollignore(path: Path) -> bool:
         if fnmatch.fnmatch(name, pattern):
             return True
         # Also support directory-level patterns like "tests/fixtures/"
-        for part in path.parts:
+        # Only below the ignore file: folders above it are not its business
+        for part in path.relative_to(base).parts:
             if fnmatch.fnmatch(part, pattern.rstrip("/")):
                 return True
     return False
+
+
+@lru_cache(maxsize=1024)
+def _git_tracked_names(directory: Path) -> frozenset[str] | None:
+    """Names git tracks directly inside `directory`. Empty outside a repo, None if git fails."""
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCAL_ENV}
+    env["LC_ALL"] = "C"
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(directory), "ls-files", "-z", "--", ":(glob)*"],
+            capture_output=True, timeout=10, env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return frozenset() if b"not a git repository" in result.stderr else None
+    return frozenset(os.fsdecode(n) for n in result.stdout.split(b"\0") if n)
+
+
+def _is_uncommitted_secret(path: Path) -> bool:
+    """True for a secret-looking file that git does not track."""
+    if not _SENSITIVE_NAME.match(path.name.lower()):
+        return False
+    return path.name not in (_git_tracked_names(path.parent) or ())
+
+
+def is_undecided(path: Path) -> bool:
+    """True if git could not say whether a secret-looking file is committed.
+
+    Such a file is not indexed, but that is no reason to drop what is stored.
+    """
+    return bool(_SENSITIVE_NAME.match(path.name.lower())) and _git_tracked_names(path.parent) is None
+
+
+def clear_caches() -> None:
+    """Forget cached ignore rules and git state.
+
+    Called at the start of every index run, so a long-lived daemon notices
+    edits to .ragdollignore and newly committed files.
+    """
+    _load_ragdollignore.cache_clear()
+    _git_tracked_names.cache_clear()
 
 
 def should_skip(path: Path) -> bool:
@@ -180,7 +244,7 @@ def should_skip(path: Path) -> bool:
         return True
     if _matches_ragdollignore(path):
         return True
-    return False
+    return _is_uncommitted_secret(path)
 
 
 def detect_language(path: Path) -> str:
@@ -243,7 +307,9 @@ def chunk_file(path: Path) -> list[RawChunk]:
         return []
     # Skip large files (likely generated/vendored)
     try:
-        if path.stat().st_size > MAX_FILE_SIZE:
+        info = path.stat()
+        # Opening a named pipe would block forever
+        if info.st_size > MAX_FILE_SIZE or not stat.S_ISREG(info.st_mode):
             return []
     except OSError:
         return []

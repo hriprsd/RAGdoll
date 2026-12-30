@@ -245,6 +245,16 @@ def _build_stack(db_path: Optional[Path]):
     return store, embedder, indexer
 
 
+def _embed_notes(store, embedder, notes: list[dict]) -> None:
+    """Recompute the vectors of memory notes, leaving their text and dates alone."""
+    if not notes:
+        return
+    vectors = embedder.embed([n["content"] for n in notes])
+    store.replace_vectors({
+        store.chunk_id(n["source_path"], 0): v for n, v in zip(notes, vectors)
+    })
+
+
 def _resolve_index_model(db: Path) -> str:
     """Which embedding model to use for `db`.
 
@@ -527,6 +537,18 @@ def index(
     if indexer._cancelled:
         console.print(f"[yellow]Cancelled - {n} chunks indexed before stop.[/yellow]")
         raise typer.Exit(130)
+
+    # Notes belong to no repo, so nothing else would ever repair these.
+    from .store import MEMORY_REPO
+    lost = {cid for cid, _ in store.without_vectors(MEMORY_REPO)}
+    if lost:
+        _embed_notes(store, embedder, [
+            m for m in store.list_memories()
+            if store.chunk_id(m["source_path"], 0) in lost
+        ])
+
+    removed = indexer._last_pruned
+    gone = f", {removed} removed (file gone or now skipped)" if removed else ""
     embedded = getattr(indexer, "_last_embedded", None)
     if embedded is not None:
         reused = indexer._last_reused
@@ -536,13 +558,13 @@ def index(
             # re-index case; spell it out so it doesn't look like a no-op bug.
             console.print(
                 f"[green]Done - nothing to embed, {unchanged} chunks already "
-                f"up to date.[/green]"
+                f"up to date{gone}.[/green]"
             )
         else:
             console.print(
                 f"[green]Done - {n} chunks written "
                 f"({embedded} embedded, {reused} reused"
-                f"{f', {unchanged} unchanged' if unchanged else ''}).[/green]"
+                f"{f', {unchanged} unchanged' if unchanged else ''}){gone}.[/green]"
             )
     else:
         console.print(f"[green]Done - {n} chunks indexed.[/green]")
@@ -572,24 +594,26 @@ def dedupe(
     db = _resolve_db(db)
     con = _sql.connect(db)
     paths = [r[0] for r in con.execute("SELECT DISTINCT source_path FROM chunks")]
+    con.close()
 
     # Group by inode. Files we can't stat (deleted/moved) are left alone.
-    by_inode: dict[int, list[str]] = {}
+    by_inode: dict[tuple[int, int], list[str]] = {}
     for p in paths:
         try:
-            ino = _os.stat(p).st_ino
+            info = _os.stat(p)
         except OSError:
             continue
-        by_inode.setdefault(ino, []).append(p)
+        by_inode.setdefault((info.st_dev, info.st_ino), []).append(p)
 
     to_delete: list[str] = []
     for ino, group in by_inode.items():
         if len(group) <= 1:
             continue
-        # Keep the canonical (real on-disk casing) variant; drop the rest.
-        canonical = str(_canonical_path(Path(group[0])))
+        # Drop a variant only if its real on-disk casing is stored as well. Hard
+        # links share an inode too, but each of those is a file of its own.
         for p in group:
-            if p != canonical:
+            canonical = str(_canonical_path(Path(p)))
+            if p != canonical and canonical in group:
                 to_delete.append(p)
 
     if not to_delete:
@@ -606,12 +630,7 @@ def dedupe(
         console.print("[yellow]--dry-run set, no changes made.[/yellow]")
         return
 
-    placeholders = ",".join("?" * len(to_delete))
-    n = con.execute(
-        f"DELETE FROM chunks WHERE source_path IN ({placeholders})", to_delete
-    ).rowcount
-    con.commit()
-    con.close()
+    n = _open_store(db).delete_sources(to_delete)
     console.print(f"[green]Deleted {n} chunk rows under non-canonical paths.[/green]")
 
 
@@ -754,7 +773,8 @@ def forget(
     db:   Path = typer.Option(None, "--db"),
 ):
     """Remove a file, directory, or memory note from the index."""
-    from .store import VectorStore, MEMORY_PREFIX
+    from .indexer import _canonical_path
+    from .store import MEMORY_PREFIX
 
     store = _open_store(db)
 
@@ -768,13 +788,14 @@ def forget(
             console.print(f"[yellow]Memory not found: {memory_id}[/yellow]")
         return
 
-    p = Path(path).expanduser().resolve()
-    if p.is_file():
-        store.delete_by_source(str(p))
-        console.print(f"[green]Removed {p}[/green]")
-    else:
-        n = store.delete_by_prefix(str(p))
+    p = _canonical_path(Path(path).expanduser())
+    # Older builds stored the casing the user typed, so remove that as well
+    typed = Path(path).expanduser().resolve()
+    n = sum(store.delete_by_prefix(q) for q in {str(p), str(typed)})
+    if n:
         console.print(f"[green]Removed {n} chunks under {p}[/green]")
+    else:
+        console.print(f"[yellow]Nothing indexed under {p}[/yellow]")
 
 
 # ---------------------------------------------------------------------------
@@ -1230,9 +1251,9 @@ def doctor(
             if not p.exists():
                 missing.append(source_path)
                 continue
-            # Sample up to 50 files to keep doctor fast
+            # Re-chunking is the slow part, so only sample that
             if sampled >= 50:
-                break
+                continue
             expected = len(chunk_file(p))
             if expected and db_count != expected:
                 partial.append(f"{p.name} ({db_count}/{expected} chunks)")
@@ -1242,7 +1263,8 @@ def doctor(
             checks.append((
                 "Deleted files", False,
                 f"{len(missing)} indexed file(s) no longer on disk. "
-                f"Run 'ragdoll forget <path>' or reindex to clean up.",
+                f"Run 'ragdoll index <repo>' to clean up, or 'ragdoll forget "
+                f"<path>' if the whole repo is gone.",
             ))
         elif len(missing) == 0:
             checks.append(("Deleted files", True, "all indexed files exist on disk"))
@@ -1283,6 +1305,28 @@ def doctor(
     except Exception as exc:
         checks.append(("Unindexed files", True, f"check skipped: {exc}"))
 
+    # 10. Chunks without a vector. Keyword search still finds them, so nothing
+    #     looks broken, but search by meaning never does.
+    try:
+        from collections import Counter
+        from .store import MEMORY_REPO
+        gaps = Counter(
+            "notes" if repo == MEMORY_REPO else Path(repo).name
+            for _, repo in store.without_vectors()
+        )
+        if gaps:
+            detail = ", ".join(f"{name}: {n}" for name, n in gaps.most_common(5))
+            more = f" +{len(gaps) - 5} more" if len(gaps) > 5 else ""
+            checks.append((
+                "Missing vectors", False,
+                f"{sum(gaps.values())} chunk(s) can't be found by meaning - "
+                f"{detail}{more}. Run 'ragdoll index <repo>' to embed them.",
+            ))
+        else:
+            checks.append(("Missing vectors", True, "every chunk has a vector"))
+    except Exception as exc:
+        checks.append(("Missing vectors", True, f"check skipped: {exc}"))
+
     # Render
     table = Table(box=box.SIMPLE_HEAVY, title="RAGdoll Doctor")
     table.add_column("Check")
@@ -1311,35 +1355,69 @@ def reindex(
     Re-embed all indexed chunks with the current model.
 
     Use this after switching embedding models, or if 'ragdoll status' reports a
-    model mismatch. Deletes all vectors and re-indexes every known repo.
+    model mismatch. Rows are overwritten in place and never deleted first, so
+    stopping early leaves every repo searchable.
     """
-    from .store import VectorStore, MEMORY_REPO
+    from .embedder import Embedder
+    from .indexer import Indexer, LockBusy
 
     store = _open_store(db)
     repos = store.list_repos()
-    if not repos:
+    notes = store.list_memories()
+    if not repos and not notes:
         console.print("[yellow]Nothing to reindex.[/yellow]")
         return
 
-    # Clear model tracking so check_embed_model records the new model
-    store.set_meta("embed_model", "")
-    store.set_meta("embed_dim", "")
+    # Not _build_stack: that sticks to the model the DB was built with, and
+    # changing the model is the point of this command.
+    embedder = Embedder(model_name=_active_model_name())
+    recorded_dim = store.get_meta("embed_dim")
+    if recorded_dim and int(recorded_dim) != embedder.dim:
+        console.print(
+            f"[red]This index holds {recorded_dim}-dim vectors but "
+            f"'{embedder.model_name}' makes {embedder.dim}-dim ones, so it can't be "
+            f"converted in place. Nothing was changed.[/red]\n"
+            f"[yellow]Point --db (or RAGDOLL_DB) at a new file and run "
+            f"'ragdoll index <path>' for each repo instead.[/yellow]"
+        )
+        raise typer.Exit(2)
+    indexer = Indexer(store, embedder)
 
-    _, embedder, indexer = _build_stack(db)
-
-    # Purge all non-memory chunks and re-index from disk
     total_chunks = 0
-    for r in repos:
+    not_found = 0
+    for i, r in enumerate(repos):
         repo_path = Path(r.repo)
         if not repo_path.exists():
             console.print(f"[yellow]Skipping (not found): {r.repo}[/yellow]")
+            not_found += 1
             continue
-        store.delete_by_prefix(r.repo)
         console.print(f"Re-indexing [bold]{r.repo}[/bold] ...")
-        n = indexer.index_path(repo_path)
+        try:
+            n = indexer.index_path(repo_path, force=True)
+        except LockBusy as e:
+            console.print(f"[yellow]{e}[/yellow]")
+            raise typer.Exit(1)
         total_chunks += n
         console.print(f"  {n} chunks")
+        if indexer._cancelled:
+            console.print(
+                f"[yellow]Stopped with {len(repos) - i - 1} more repo(s) to go. Nothing "
+                f"was deleted: anything not re-embedded keeps its old vector. Run "
+                f"'ragdoll reindex' again to finish.[/yellow]"
+            )
+            raise typer.Exit(130)
 
+    _embed_notes(store, embedder, notes)
+
+    # Recorded last, so an interrupted model switch still shows as a mismatch.
+    store.set_meta("embed_model", embedder.model_name)
+    store.set_meta("embed_dim", str(embedder.dim))
+
+    if not_found:
+        console.print(
+            f"[yellow]{not_found} repo(s) weren't found and keep their old vectors. "
+            f"Remove them with 'ragdoll forget <path>'.[/yellow]"
+        )
     console.print(f"[green]Done - {total_chunks} total chunks re-indexed.[/green]")
 
 
@@ -1382,6 +1460,12 @@ def export_cmd(
         console.print(f"[green]Exported {n} chunks to {out}[/green]")
 
 
+_IMPORT_FIELDS = (
+    "id", "content", "content_hash", "source_path", "repo", "language",
+    "chunk_index", "start_line", "end_line",
+)
+
+
 @app.command(name="import")
 def import_cmd(
     src: Path = typer.Argument(..., help="JSONL file produced by 'ragdoll export'"),
@@ -1396,63 +1480,62 @@ def import_cmd(
 
     The source file is expected to be produced by 'ragdoll export'.
     Vectors are reused as-is - the embedding model must match the one this
-    DB is bound to. We sniff the first row to verify the dimension and
-    refuse the import on mismatch (rather than silently corrupting search
-    quality).
+    DB is bound to. The whole file is checked first, and a bad row or a
+    dimension mismatch refuses the import before anything is changed.
     """
     import json
-    from .store import VectorStore
 
     # Expected dim for the active model (honors --fast/--quantized). Plain dict
     # lookup - no model load.
     expected_dim = _active_model_dim()
     store = _open_store(db)
+    db_model = store.get_meta("embed_model")
 
-    # --- preflight: dim check off the first row ----------------------------
-    first_vec_dim: int | None = None
+    # Read the whole file before touching the DB. A bad line halfway through
+    # would otherwise leave a partial import, or an emptied DB with --replace.
+    total = 0
     with open(src) as fh:
-        for line in fh:
+        for lineno, line in enumerate(fh, 1):
             line = line.strip()
             if not line:
                 continue
             try:
                 row = json.loads(line)
-            except json.JSONDecodeError as exc:
-                console.print(f"[red]Malformed JSONL on first non-empty line: {exc}[/red]")
+                vec = row["vector"]
+                missing = [k for k in _IMPORT_FIELDS if row.get(k) is None]
+                if missing or not isinstance(vec, list):
+                    raise ValueError(f"missing or invalid field: {(missing or ['vector'])[0]}")
+            except (ValueError, KeyError, TypeError) as exc:
+                console.print(
+                    f"[red]Line {lineno} is not a valid export row ({exc}). "
+                    f"Nothing was imported.[/red]"
+                )
                 raise typer.Exit(1)
-            vec = row.get("vector")
-            if isinstance(vec, list):
-                first_vec_dim = len(vec)
-            break
+            if len(vec) != expected_dim:
+                console.print(
+                    f"[red]Vector dim mismatch on line {lineno}: import file has "
+                    f"dim={len(vec)}, this build expects dim={expected_dim}.[/red]\n"
+                    f"[yellow]Re-export from the source machine with the matching "
+                    f"embedding model, or reindex from source code instead.[/yellow]"
+                )
+                raise typer.Exit(2)
+            # Older exports may not record a model
+            file_model = row.get("embed_model")
+            if db_model and file_model and db_model != file_model:
+                console.print(
+                    f"[red]Model mismatch: DB={db_model!r}, file={file_model!r}.[/red]\n"
+                    f"[yellow]Run `ragdoll reindex` after import or import into a "
+                    f"fresh DB.[/yellow]"
+                )
+                raise typer.Exit(2)
+            total += 1
 
-    if first_vec_dim is not None and first_vec_dim != expected_dim:
-        console.print(
-            f"[red]Vector dim mismatch: import file has dim={first_vec_dim}, "
-            f"this build expects dim={expected_dim}.[/red]\n"
-            f"[yellow]Re-export from the source machine with the matching "
-            f"embedding model, or reindex from source code instead.[/yellow]"
-        )
-        raise typer.Exit(2)
-
-    # Cross-check the recorded model name if both sides have one
-    db_model = store.get_meta("embed_model")
-    file_model = None
-    # Look at row metadata if present (older exports may not have it)
-    if isinstance(row, dict):
-        file_model = row.get("embed_model")
-    if db_model and file_model and db_model != file_model:
-        console.print(
-            f"[red]Model mismatch: DB={db_model!r}, file={file_model!r}.[/red]\n"
-            f"[yellow]Run `ragdoll reindex` after import or import into a "
-            f"fresh DB.[/yellow]"
-        )
-        raise typer.Exit(2)
-
-    if replace:
-        for r in store.list_repos():
-            store.delete_by_prefix(r.repo)
+    if not total:
+        console.print(f"[yellow]{src} has no rows. Nothing was imported.[/yellow]")
+        return
 
     batch: list[dict] = []
+    imported: set[str] = set()
     n = 0
     with open(src) as fh:
         for line in fh:
@@ -1460,6 +1543,7 @@ def import_cmd(
             if not line:
                 continue
             row = json.loads(line)
+            imported.add(row["id"])
             batch.append(row)
             if len(batch) >= 500:
                 store.upsert(batch)
@@ -1468,6 +1552,10 @@ def import_cmd(
     if batch:
         store.upsert(batch)
         n += len(batch)
+
+    # Last, so an import that is interrupted never leaves less than before
+    if replace:
+        store.delete_all_except(imported)
 
     console.print(f"[green]Imported {n} chunks from {src}[/green]")
 
@@ -1680,6 +1768,10 @@ def _unrecord_hook_repo(repo_path: Path) -> None:
         reg.unlink()
 
 
+# post-rewrite: a rebase puts files back without any other hook firing
+_HOOKS = ("post-checkout", "post-merge", "post-rewrite")
+
+
 def _hook_block(db_override: str | None) -> str:
     """Build the bracketed hook block.
 
@@ -1727,7 +1819,7 @@ def _write_hook(hook_path: Path, block: str) -> str:
 def hooks_install(
     repo: Path = typer.Argument(Path("."), help="Git repo root (default: cwd)"),
 ):
-    """Install post-checkout and post-merge hooks to auto-index on git operations."""
+    """Install post-checkout, post-merge and post-rewrite hooks to auto-index on git operations."""
     repo_root = repo.expanduser().resolve()
     hooks_dir = repo_root / ".git" / "hooks"
     if not hooks_dir.exists():
@@ -1739,7 +1831,7 @@ def hooks_install(
     db_override = os.environ.get("RAGDOLL_DB")
     block = _hook_block(db_override)
 
-    for hook in ("post-checkout", "post-merge"):
+    for hook in _HOOKS:
         hook_path = hooks_dir / hook
         try:
             action = _write_hook(hook_path, block)
@@ -1761,7 +1853,7 @@ def hooks_uninstall(
     import re
     repo_root = repo.expanduser().resolve()
     hooks_dir = repo_root / ".git" / "hooks"
-    for hook in ("post-checkout", "post-merge"):
+    for hook in _HOOKS:
         hook_path = hooks_dir / hook
         if not hook_path.exists():
             continue

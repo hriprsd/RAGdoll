@@ -17,6 +17,7 @@ import logging
 import os
 import queue
 import signal
+import stat
 import sys
 import threading
 import time
@@ -28,8 +29,9 @@ from typing import Callable, Optional
 
 import git
 
-from .chunker import chunk_file, SKIP_DIRS
-from .embedder import Embedder
+from .chunker import chunk_file, clear_caches, is_undecided, should_skip, MAX_FILE_SIZE, SKIP_DIRS
+from .embedder import Embedder, _MAX_BATCH_COUNT
+from .search import pack_vector
 from .store import VectorStore
 
 logger = logging.getLogger(__name__)
@@ -115,18 +117,23 @@ BATCH_SIZE = _adaptive_batch_size()
 # always gets full batches instead of one underfull batch per small file.
 #   - PLAN_QUEUE_MAX: how many planned files may wait ahead of the embedder.
 #     Bounded so a fast producer can't read the whole repo into RAM.
-#   - ROW_FLUSH: upsert staged rows once this many accumulate (keeps the write
-#     amortised and memory flat).
+#   - ROW_FLUSH: how many rows to upsert per transaction (keeps the write
+#     amortised without holding the write lock for long).
 PLAN_QUEUE_MAX = int(os.environ.get("RAGDOLL_PLAN_QUEUE", 16))
 ROW_FLUSH = int(os.environ.get("RAGDOLL_ROW_FLUSH", 512))
 
-# How many pending chunks to accumulate before handing them to the embedder.
-# The embedder length-sorts each call to minimise padding waste (onnxruntime
-# pads every sequence in a batch to the longest), so a bigger pool means each
-# padded sub-batch is tighter. Buffering chunks is cheap (~700 chars each), the
-# producer keeps refilling it, so a window well above BATCH_SIZE is a free win.
+# How many pending chunks to accumulate before embedding them. Each window is
+# length-sorted to minimise padding waste (onnxruntime pads every sequence in a
+# batch to the longest), so a bigger pool means each padded batch is tighter.
+# Buffering chunks is cheap (~700 chars each), the producer keeps refilling it,
+# so a window well above BATCH_SIZE is a free win.
 # Tunable via RAGDOLL_EMBED_WINDOW.
 EMBED_WINDOW = int(os.environ.get("RAGDOLL_EMBED_WINDOW", max(BATCH_SIZE * 8, 1024)))
+
+# How many chunks of a window go to the embedder per call. Ctrl+C takes effect
+# between calls, so this bounds how long a cancel takes. Larger calls would gain
+# nothing: the embedder splits them into batches of _MAX_BATCH_COUNT anyway.
+EMBED_BATCH = min(BATCH_SIZE, _MAX_BATCH_COUNT)
 
 # --- Process lock ------------------------------------------------------------
 # Prevents multiple `ragdoll index` invocations from loading ONNX models
@@ -194,6 +201,9 @@ def _index_lock(timeout: Optional[int] = None, *, purpose: str = "index"):
     `LockBusy` (fail fast) instead of blocking silently or piling on another
     model.
 
+    `purpose="search"` uses a lock of its own: searches take turns with each
+    other, but do not have to wait for an index run that may take hours.
+
     Uses fcntl on Unix. On platforms without fcntl, skips locking (better to
     risk contention than to crash).
     """
@@ -206,10 +216,11 @@ def _index_lock(timeout: Optional[int] = None, *, purpose: str = "index"):
         yield
         return
 
-    _LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = _LOCK_PATH.with_name(".search.lock") if purpose == "search" else _LOCK_PATH
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock_fd = None
     try:
-        lock_fd = open(_LOCK_PATH, "w")
+        lock_fd = open(lock_path, "w")
         deadline = time.monotonic() + timeout
         notified = False
         while True:
@@ -293,9 +304,65 @@ def _find_repo_root(path: Path) -> str:
         return str(path)
 
 
+def _is_rebasing(path: Path) -> bool:
+    """True while a rebase runs. Files of the commits it replays are off disk then."""
+    root = Path(_find_repo_root(path))
+    try:
+        git_dir = Path(git.Repo(root).git_dir)
+    except (git.InvalidGitRepositoryError, git.NoSuchPathError):
+        return False
+    return any((git_dir / name).exists() for name in ("rebase-merge", "rebase-apply"))
+
+
+def _is_gone(path: Path) -> bool:
+    """True if a stored file that the walk did not visit has to leave the index.
+
+    That takes proof: it is deleted, or it is something the walk skips on
+    purpose. A permission or IO error proves nothing, so the rows are kept.
+    """
+    try:
+        mode = os.stat(path).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        # An unmounted volume leaves an empty folder behind. Git removes emptied
+        # folders, so finding one is a better sign of that than of a deletion.
+        parent = next(p for p in path.parents if p.is_dir())
+        try:
+            return any(not e.name.startswith(".") for e in os.scandir(parent))
+        except OSError:
+            return False
+    except OSError:
+        return False
+    if is_undecided(path):
+        return False
+    # Stored paths are fully resolved, with the casing on disk. If that no longer
+    # holds, a folder became a symlink or was renamed from Docs to docs.
+    return not stat.S_ISREG(mode) or should_skip(path) or str(_canonical_path(path)) != str(path)
+
+
+def _is_blank(path: Path) -> bool:
+    """True if a file that produced no chunks really has nothing to index.
+
+    chunk_file() returns nothing for a file it cannot read, too. The rows of such
+    a file are kept. Once the file proves readable, chunk_file() is asked again
+    in case the error was a passing one.
+    """
+    if is_undecided(path):
+        return False
+    if should_skip(path):
+        return True
+    try:
+        with open(path, "rb") as f:
+            f.read(MAX_FILE_SIZE)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return not chunk_file(path)
+
+
 @dataclass
 class FilePlan:
-    """Result of planning one file: what to prune, reuse, and embed.
+    """Result of planning one file: what to write, move, and delete.
 
     Produced without touching the DB or the embedder, so it can be built on a
     background thread while the main thread embeds the previous batch.
@@ -303,10 +370,10 @@ class FilePlan:
     path: Path
     repo: str
     raw_count: int
-    reused: list = field(default_factory=list)      # (idx, rc, hash, vector)
-    to_embed: list = field(default_factory=list)    # (idx, rc, hash)
+    to_write: list = field(default_factory=list)     # (idx, rc, hash) - new content at this index
+    moved: list = field(default_factory=list)        # (path, idx, start, end) - only lines differ
     removed: list = field(default_factory=list)      # chunk indices to delete
-    unchanged: int = 0                               # chunks identical in place, skipped entirely
+    unchanged: int = 0                               # chunks whose content is already stored
 
 
 class Indexer:
@@ -320,10 +387,27 @@ class Indexer:
         self._last_embedded = 0
         self._last_reused = 0
         self._last_unchanged = 0
+        # Chunks removed along with their file: deleted, excluded or emptied
+        self._last_pruned = 0
+        # What `ragdoll status` shows: (repo, files done, total). None for a
+        # single file, which is over too soon to report on.
+        self._progress: tuple[str, int, int] | None = None
+        self._last_beat = 0.0
 
     def cancel(self) -> None:
         """Request graceful cancellation. Honored between files and batches."""
         self._cancelled = True
+
+    def _heartbeat(self) -> None:
+        """Tell `ragdoll status` this run is alive, at most once a second.
+
+        Also called between embed batches: one window of chunks can take minutes,
+        and without a beat `status` would call a healthy run stalled.
+        """
+        now = time.monotonic()
+        if self._progress and now - self._last_beat >= 1.0:
+            _write_status(*self._progress)
+            self._last_beat = now
 
     @contextmanager
     def _sigint_handler(self):
@@ -336,25 +420,21 @@ class Indexer:
         or between batches) instead of running to completion.
 
         First Ctrl+C: set flag, log a notice, keep going to a safe stop.
-        Second Ctrl+C: restore default handler so the user can hard-kill.
+        Second Ctrl+C: handled by the OS, which kills the process at once.
         """
         if signal.getsignal(signal.SIGINT) is None:
             # Non-main thread - can't install signal handlers. No-op.
             yield
             return
-        hits = {"n": 0}
 
         def handler(signum, frame):
-            hits["n"] += 1
             self._cancelled = True
-            if hits["n"] == 1:
-                logger.warning(
-                    "Cancellation requested - finishing current batch then stopping. "
-                    "Press Ctrl+C again to abort immediately."
-                )
-            else:
-                # Restore default so the next signal kills the process
-                signal.signal(signal.SIGINT, signal.SIG_DFL)
+            # Restore default so the next signal kills the process
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            logger.warning(
+                "Cancellation requested - finishing current batch then stopping. "
+                "Press Ctrl+C again to abort immediately."
+            )
 
         try:
             previous = signal.signal(signal.SIGINT, handler)
@@ -371,6 +451,7 @@ class Indexer:
         self,
         path: Path,
         progress: Optional[Callable[[int, int], None]] = None,
+        force: bool = False,
     ) -> int:
         """Index a file or directory. Returns number of chunks indexed.
 
@@ -380,18 +461,29 @@ class Indexer:
 
         Args:
             progress: Optional callback(files_done, total_files) for progress reporting.
+            force: Embed everything again, for example after a model switch. Rows
+                are overwritten one batch at a time and never deleted up front, so
+                a crash or cancel leaves the remaining old rows searchable.
         """
         # Reset cancellation flag and per-run stats for this run
         self._cancelled = False
         self._last_embedded = 0
         self._last_reused = 0
         self._last_unchanged = 0
+        self._last_pruned = 0
 
-        # Validate embedding model against DB on first call
+        # Validate embedding model against DB on first call. A forced run is
+        # there to replace the vectors of another model, so it has no use for the
+        # warning. It still records the model if the DB has none.
         global _model_checked
-        if not _model_checked:
+        if not _model_checked and not (force and self._store.get_meta("embed_model")):
             self._store.check_embed_model(self._embedder.model_name, self._embedder.dim)
             _model_checked = True
+
+        # The daemon indexes many times in one process and has to see edits to
+        # .ragdollignore and files that were committed since the last run.
+        clear_caches()
+        _real_case_dir.cache_clear()
 
         # Normalize on-disk casing once for the run - `_walk_files` does this
         # per-file too, but doing it here covers the single-file branch.
@@ -404,26 +496,31 @@ class Indexer:
 
             try:
                 if path.is_file():
-                    return self._index_file(path)
+                    return self._index_file(path, force)
 
                 # Collect indexable files first (with directory pruning)
-                files = list(self._walk_files(path))
+                unlisted: list[str] = []
+                files = list(self._walk_files(path, unlisted))
                 total = len(files)
 
+                # Also the reason not to prune anything here: an unmounted volume
+                # looks just like an empty directory.
                 if not files:
                     return 0
 
-                self._status_repo = path.name
-                _write_status(path.name, 0, total)
+                self._progress = (path.name, 0, total)
+                self._heartbeat()
 
-                # Preload per-chunk hashes AND existing vectors keyed by content hash
-                # in one query each - lets the indexer skip embedding any chunk whose
-                # content is unchanged (even when its *position* in the file shifted).
-                all_hashes = self._store.all_hashes_by_index()
-                all_vectors = self._store.all_vectors_by_hash()
+                # What the DB holds for this directory, so unchanged chunks can be
+                # skipped. Vectors are looked up later, only for changed content.
+                known = self._store.chunk_map(str(path), include_unembedded=True)
 
-                return self._index_dir(files, total, all_hashes, all_vectors, progress)
+                indexed, blank = self._index_dir(files, total, known, progress, force)
+                if not self._cancelled and not _is_rebasing(path):
+                    self._last_pruned = self._prune(files, blank, known, unlisted)
+                return indexed
             finally:
+                self._progress = None
                 _clear_status()
                 # Release ONNX model memory immediately. Without this,
                 # the model weights (~500 MB) and inference buffers stay
@@ -431,7 +528,7 @@ class Indexer:
                 # runaway memory after `ragdoll index` completes.
                 self._embedder.unload()
 
-    def _index_dir(self, files, total, all_hashes, all_vectors, progress) -> int:
+    def _index_dir(self, files, total, known, progress, force) -> tuple[int, list[str]]:
         """Index a directory's files with a read/embed/write pipeline.
 
         A background thread reads + chunks + plans files (disk I/O + CPU, no DB,
@@ -439,21 +536,20 @@ class Indexer:
         inference, so planning genuinely overlaps it) and does all DB writes -
         keeping SQLite single-threaded. Chunks are batched across files so the
         model always gets full batches instead of one underfull batch per file.
+
+        Returns the number of rows written, and the files that have rows in the
+        DB but produced no chunks this time.
         """
         SENTINEL = object()
         plan_q: queue.Queue = queue.Queue(maxsize=PLAN_QUEUE_MAX)
+        stop = threading.Event()
 
         def produce():
             try:
                 for f in files:
-                    if self._cancelled:
+                    if self._cancelled or stop.is_set():
                         break
-                    plan = self._plan_file(
-                        f,
-                        all_hashes.get(str(f), {}),
-                        all_vectors.get(str(f), {}),
-                    )
-                    plan_q.put((f, plan))
+                    plan_q.put((f, self._plan_file(f, known.get(str(f), {}), force)))
             except Exception as exc:  # surface to the consumer, don't die silently
                 plan_q.put(exc)
             finally:
@@ -464,86 +560,44 @@ class Indexer:
         )
         producer.start()
 
-        staged_rows: list[dict] = []
-        embed_buf: list = []  # (path, repo, idx, rc, hash)
+        window: list[FilePlan] = []  # planned files waiting to be written
+        window_chunks = 0
+        run_vectors: dict[str, bytes] = {}
+        blank: list[str] = []
         indexed = 0
         files_done = 0
-        status_repo = getattr(self, "_status_repo", "")
-        last_status = 0.0
-
-        # Global content-hash -> vector cache. Seeded from every vector already in
-        # the DB, then grown as we embed. Lets identical chunks (boilerplate
-        # repeated across files - license headers, shared helm templates, vendored
-        # snippets) be embedded ONCE per run instead of once per file. Measured
-        # ~18-25% of chunks in config-heavy repos are cross-file duplicates.
-        run_vectors: dict[str, list] = {}
-        for fv in all_vectors.values():
-            run_vectors.update(fv)
-
-        def flush_embed() -> None:
-            nonlocal indexed
-            if not embed_buf:
-                return
-            # Only embed content we don't already have a vector for (globally or
-            # earlier this run). Everything else reuses the cached vector.
-            need: dict[str, str] = {}  # hash -> content, unique
-            for (_, _, _, rc_, h_) in embed_buf:
-                if h_ not in run_vectors and h_ not in need:
-                    need[h_] = rc_.content
-            if need:
-                hashes = list(need)
-                vectors = self._embedder.embed([need[h] for h in hashes])
-                for h, vec in zip(hashes, vectors):
-                    run_vectors[h] = vec
-                throttle = _embed_throttle()
-                if throttle:
-                    time.sleep(throttle)
-            for (p_, repo_, idx_, rc_, h_) in embed_buf:
-                staged_rows.append(self._row(p_, repo_, idx_, rc_, h_, run_vectors[h_]))
-            indexed += len(embed_buf)
-            self._last_embedded += len(need)
-            self._last_reused += len(embed_buf) - len(need)
-            embed_buf.clear()
-
-        def flush_rows() -> None:
-            if staged_rows:
-                self._store.upsert(staged_rows)
-                staged_rows.clear()
+        all_planned = False
+        status_repo = self._progress[0] if self._progress else ""
 
         try:
             while True:
                 item = plan_q.get()
                 if item is SENTINEL:
+                    all_planned = True
                     break
                 if isinstance(item, Exception):
                     raise item
 
                 f, plan = item
                 files_done += 1
-                if plan is not None:
-                    if plan.removed:
-                        self._store.delete_chunks_by_index(str(f), plan.removed)
-                    for (idx, rc, h, vec) in plan.reused:
-                        staged_rows.append(self._row(f, plan.repo, idx, rc, h, vec))
-                        indexed += 1
-                    self._last_reused += len(plan.reused)
+                if plan is None:
+                    if str(f) in known:
+                        blank.append(str(f))
+                else:
                     self._last_unchanged += plan.unchanged
-                    for (idx, rc, h) in plan.to_embed:
-                        embed_buf.append((f, plan.repo, idx, rc, h))
-                    if len(embed_buf) >= EMBED_WINDOW:
-                        flush_embed()
-                    if len(staged_rows) >= ROW_FLUSH:
-                        flush_rows()
+                    if plan.to_write or plan.moved or plan.removed:
+                        window.append(plan)
+                        window_chunks += len(plan.to_write)
+                    if window_chunks >= EMBED_WINDOW:
+                        indexed += self._write_plans(window, run_vectors, force)
+                        window.clear()
+                        window_chunks = 0
 
                 if progress:
                     progress(files_done, total)
 
-                # Heartbeat for `ragdoll status`, throttled to ~1/sec so a big
-                # repo doesn't hammer the filesystem.
-                now = time.monotonic()
-                if now - last_status >= 1.0:
-                    _write_status(status_repo, files_done, total)
-                    last_status = now
+                self._progress = (status_repo, files_done, total)
+                self._heartbeat()
 
                 if self._cancelled:
                     logger.warning(
@@ -551,13 +605,14 @@ class Indexer:
                     )
                     break
 
-            # Commit whatever's been planned/embedded so far
-            flush_embed()
-            flush_rows()
+            # Commit whatever's been planned so far
+            indexed += self._write_plans(window, run_vectors, force)
         finally:
-            if self._cancelled:
+            stop.set()
+            if not all_planned:
                 # We stopped early; a producer parked on a full queue would
-                # deadlock the join. Drain until its sentinel to free it.
+                # deadlock the join. Drain until its sentinel to free it. If that
+                # has been read already, this would only wait for the timeout.
                 while True:
                     try:
                         leftover = plan_q.get(timeout=10)
@@ -567,16 +622,100 @@ class Indexer:
                         break
             producer.join(timeout=5)
 
-        return indexed
+        return indexed, blank
+
+    def _write_plans(
+        self, plans: list[FilePlan], run_vectors: dict[str, bytes], force: bool
+    ) -> int:
+        """Bring the DB in line with some planned files. Returns rows written.
+
+        Only content without a vector goes to the model. The rest reuses one from
+        earlier in this run (`run_vectors`, hash -> packed vector) or, unless
+        forced, from any chunk in the DB. That way identical chunks (boilerplate
+        repeated across files - license headers, shared helm templates, vendored
+        snippets) are embedded ONCE instead of once per file. Measured ~18-25% of
+        chunks in config-heavy repos are cross-file duplicates.
+        """
+        pending = [(plan, idx, rc, h) for plan in plans for (idx, rc, h) in plan.to_write]
+        need = {h: rc.content for (_, _, rc, h) in pending if h not in run_vectors}
+        stored = self._store.vectors_for_hashes(need) if need and not force else {}
+        embedded = self._embed({h: text for h, text in need.items() if h not in stored})
+        run_vectors.update(embedded)
+
+        rows = []
+        for (plan, idx, rc, h) in pending:
+            vector = run_vectors.get(h) or stored.get(h)
+            if vector is not None:  # None after a cancel, the next run embeds it
+                rows.append(self._row(plan.path, plan.repo, idx, rc, h, vector))
+        for start in range(0, len(rows), ROW_FLUSH):
+            self._store.upsert(rows[start : start + ROW_FLUSH])
+
+        moved = [m for plan in plans for m in plan.moved]
+        if moved:
+            self._store.update_lines(moved)
+
+        # Last, because their content may just have moved to another index. If we
+        # were cancelled that row may be missing, so leave these to the next run.
+        if not self._cancelled:
+            for plan in plans:
+                self._store.delete_chunks_by_index(str(plan.path), plan.removed)
+
+        self._last_embedded += len(embedded)
+        self._last_reused += len(rows) - len(embedded)
+        return len(rows)
+
+    def _embed(self, texts: dict[str, str]) -> dict[str, bytes]:
+        """Embed {hash: text}. Returns {hash: packed vector}, incomplete if cancelled."""
+        vectors: dict[str, bytes] = {}
+        throttle = _embed_throttle()
+        hashes = sorted(texts, key=lambda h: len(texts[h]))
+        for start in range(0, len(hashes), EMBED_BATCH):
+            if self._cancelled:
+                # Don't start another (multi-second) embed batch after Ctrl+C.
+                # Partially-indexed files are fine - each chunk row is independent.
+                break
+            batch = hashes[start : start + EMBED_BATCH]
+            for h, vec in zip(batch, self._embedder.embed([texts[h] for h in batch])):
+                vectors[h] = pack_vector(vec)
+            self._heartbeat()
+            if throttle:
+                time.sleep(throttle)
+        return vectors
+
+    def _prune(
+        self, files: list[Path], blank: list[str], known: dict[str, dict], unlisted: list[str]
+    ) -> int:
+        """Remove the rows of files that are gone, excluded or now blank.
+
+        `known` limits this to rows under the directory that was indexed, and
+        `unlisted` holds the directories in it that could not be read. Returns
+        the number of chunks removed.
+        """
+        walked = {str(f) for f in files}
+        unlisted_prefixes = tuple(os.path.join(d, "") for d in unlisted)
+        dead = [p for p in blank if _is_blank(Path(p))]
+        dead += [
+            p for p in known
+            if p not in walked and not p.startswith(unlisted_prefixes) and _is_gone(Path(p))
+        ]
+        return self._store.delete_sources(dead)
 
     def remove_path(self, path: Path) -> None:
         """Remove all chunks for a deleted file."""
         self._store.delete_by_source(str(path))
         logger.debug(f"Removed {path} from index")
 
-    def _walk_files(self, root: Path):
-        """Walk directory tree, pruning skip dirs early and skipping symlinks."""
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    def _walk_files(self, root: Path, unlisted: list[str]):
+        """Walk directory tree, pruning skip dirs early and skipping symlinks.
+
+        Directories that can't be listed are added to `unlisted`.
+        """
+        def on_error(exc: OSError) -> None:
+            unlisted.append(exc.filename or str(root))
+
+        for dirpath, dirnames, filenames in os.walk(root, onerror=on_error, followlinks=False):
+            if self._cancelled:
+                return
             # Prune directories in-place so os.walk doesn't descend into them
             dirnames[:] = [
                 d for d in dirnames
@@ -597,47 +736,35 @@ class Indexer:
     def _plan_file(
         self,
         path: Path,
-        existing_hashes: dict[int, str],
-        existing_vectors: dict[str, list[float]],
+        existing: dict[int, tuple[str, int, int]],
+        force: bool = False,
     ) -> FilePlan | None:
-        """Chunk a file and decide what to prune / reuse / embed - no DB writes,
-        no embedding. Safe to run on a background thread.
+        """Chunk a file and compare it with its stored chunks - no DB access, no
+        embedding. Safe to run on a background thread. None if it has no chunks.
 
-        Two-tier reuse, in order of preference:
-
-        1. If the chunk at position `idx` still has the same content hash as in
-           the DB, nothing is written - the existing row is already correct.
-        2. Otherwise, if the new chunk's content hash matches *any* vector
-           already stored for this file (content-anchored), the existing vector
-           is reused and only the row is re-written at the new position. This
-           makes insertion-at-top cheap: inserting a function above the rest
-           re-indexes rows but re-embeds nothing.
-        3. Only genuinely new content is sent to the embedder.
+        `existing` is the file's entry in `VectorStore.chunk_map()`. If the chunk
+        at position `idx` still has the same content hash, its row is already
+        correct apart from the line numbers, which shift when lines are added or
+        removed further up. Anything else is written, and `_write_plans` finds
+        out whether its content needs embedding: after inserting a function at
+        the top of a file, every chunk below has a new index but a known vector.
         """
         raw_chunks = chunk_file(path)
         if not raw_chunks:
             return None
 
-        repo = _find_repo_root(path.parent)
-        reused: list = []
-        to_embed: list = []
-        unchanged = 0
+        plan = FilePlan(path=path, repo=_find_repo_root(path.parent), raw_count=len(raw_chunks))
         for idx, rc in enumerate(raw_chunks):
             new_hash = VectorStore.content_hash(rc.content)
-            if existing_hashes.get(idx) == new_hash:
-                unchanged += 1
-                continue  # row already correct - no write at all
-            cached = existing_vectors.get(new_hash)
-            if cached is not None:
-                reused.append((idx, rc, new_hash, cached))
-            else:
-                to_embed.append((idx, rc, new_hash))
-
-        removed = [idx for idx in existing_hashes if idx >= len(raw_chunks)]
-        return FilePlan(
-            path=path, repo=repo, raw_count=len(raw_chunks),
-            reused=reused, to_embed=to_embed, removed=removed, unchanged=unchanged,
-        )
+            old_hash, start, end = existing.get(idx, ("", 0, 0))
+            if force or old_hash != new_hash:
+                plan.to_write.append((idx, rc, new_hash))
+                continue
+            plan.unchanged += 1
+            if (start, end) != (rc.start_line, rc.end_line):
+                plan.moved.append((str(path), idx, rc.start_line, rc.end_line))
+        plan.removed = [idx for idx in existing if idx >= len(raw_chunks)]
+        return plan
 
     @staticmethod
     def _row(path: Path, repo: str, idx: int, rc, content_hash: str, vector) -> dict:
@@ -655,62 +782,17 @@ class Indexer:
             "vector": vector,
         }
 
-    def _index_file(
-        self,
-        path: Path,
-        existing_hashes: dict[int, str] | None = None,
-        existing_vectors: dict[str, list[float]] | None = None,
-    ) -> int:
+    def _index_file(self, path: Path, force: bool = False) -> int:
         """Index a single file, reusing unchanged chunks.
 
         Used for the single-file path; directory indexing uses the pipelined
-        path in `_index_dir`. Shares chunking/partition logic via `_plan_file`.
+        path in `_index_dir`. Shares planning and writing with it.
         """
-        if existing_hashes is None:
-            existing_hashes = self._store.hashes_by_index(str(path))
-        if existing_vectors is None:
-            existing_vectors = self._store.vectors_by_hash(str(path))
-
-        plan = self._plan_file(path, existing_hashes, existing_vectors)
+        known = self._store.chunk_map(str(path), include_unembedded=True).get(str(path), {})
+        plan = self._plan_file(path, known, force)
         if plan is None:
+            if known and _is_blank(path):
+                self._last_pruned = self._store.delete_by_source(str(path))
             return 0
-        # Record unchanged chunks before any early return so a no-op re-index
-        # still reports "already up to date" instead of a silent zero.
         self._last_unchanged += plan.unchanged
-        if plan.removed:
-            self._store.delete_chunks_by_index(str(path), plan.removed)
-        if not plan.reused and not plan.to_embed:
-            return 0
-
-        rows = [
-            self._row(path, plan.repo, idx, rc, h, vec)
-            for (idx, rc, h, vec) in plan.reused
-        ]
-        embedded = 0
-        seen: dict[str, list] = {}  # hash -> vector; dedup identical chunks in one file
-        throttle = _embed_throttle()
-        for start in range(0, len(plan.to_embed), BATCH_SIZE):
-            if self._cancelled:
-                # Don't start another (multi-second) embed batch after Ctrl+C.
-                # Partially-indexed files are fine - each chunk row is independent.
-                break
-            batch = plan.to_embed[start : start + BATCH_SIZE]
-            need: dict[str, str] = {}  # hash -> content, unique & not yet embedded
-            for (_, rc, h) in batch:
-                if h not in seen and h not in need:
-                    need[h] = rc.content
-            if need:
-                hs = list(need)
-                vectors = self._embedder.embed([need[h] for h in hs])
-                for h, vec in zip(hs, vectors):
-                    seen[h] = vec
-                embedded += len(need)
-                if throttle:
-                    time.sleep(throttle)
-            for (idx, rc, h) in batch:
-                rows.append(self._row(path, plan.repo, idx, rc, h, seen[h]))
-
-        self._store.upsert(rows)
-        self._last_reused += len(plan.reused) + (len(plan.to_embed) - embedded)
-        self._last_embedded += embedded
-        return len(plan.reused) + len(plan.to_embed)
+        return self._write_plans([plan], {}, force)

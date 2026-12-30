@@ -1,8 +1,13 @@
 """Tests for the chunker module."""
 
+import subprocess
 from pathlib import Path
+
+import pytest
+
 from ragdoll.chunker import (
     chunk_file,
+    clear_caches,
     should_skip,
     detect_language,
     _chunk_python,
@@ -48,6 +53,88 @@ class TestShouldSkip:
     def test_allows_markdown(self, tmp_path):
         f = tmp_path / "README.md"
         f.write_text("# Hello")
+        assert should_skip(f) is False
+
+
+class TestSecretFiles:
+    """Local secrets stay out of the index; committed config stays searchable."""
+
+    def _repo(self, tmp_path):
+        def git(*args):
+            subprocess.run(
+                ["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                check=True, capture_output=True,
+            )
+        git("init", "-q")
+        return git
+
+    @pytest.fixture(autouse=True)
+    def _fresh_caches(self):
+        clear_caches()
+        yield
+        clear_caches()
+
+    @pytest.mark.parametrize("name", [
+        "terraform.tfstate", "terraform.tfstate.backup", "prod.tfstate.1700000000.backup",
+    ])
+    def test_terraform_state_is_never_indexed(self, tmp_path, name):
+        git = self._repo(tmp_path)
+        f = tmp_path / name
+        f.write_text('{"password": "hunter2"}')
+        git("add", "-f", name)
+        git("commit", "-qm", "x")
+        assert should_skip(f) is True
+
+    @pytest.mark.parametrize("name", [
+        "prod.tfvars", "prod.tfvars.json", "secrets.yaml", "db-secret.yml",
+        "Secrets.yaml", "app-credentials.json", "prod.env", "kubeconfig",
+    ])
+    def test_secret_names_need_a_commit(self, tmp_path, name):
+        git = self._repo(tmp_path)
+        f = tmp_path / "envs" / name
+        f.parent.mkdir()
+        f.write_text("password = hunter2")
+        assert should_skip(f) is True
+        assert chunk_file(f) == []
+
+        git("add", ".")
+        git("commit", "-qm", "x")
+        clear_caches()
+        assert should_skip(f) is False
+        assert chunk_file(f)
+
+    def test_gitignored_secret_beside_a_committed_one(self, tmp_path):
+        git = self._repo(tmp_path)
+        (tmp_path / ".gitignore").write_text("local.tfvars\n")
+        (tmp_path / "dev.tfvars").write_text("region = us")
+        (tmp_path / "local.tfvars").write_text("token = abc")
+        git("add", ".")
+        git("commit", "-qm", "x")
+        assert should_skip(tmp_path / "dev.tfvars") is False
+        assert should_skip(tmp_path / "local.tfvars") is True
+
+    def test_outside_a_repo_secret_names_are_skipped(self, tmp_path):
+        f = tmp_path / "secrets.yaml"
+        f.write_text("password: hunter2")
+        assert should_skip(f) is True
+
+    def test_committed_file_still_recognised_inside_a_git_hook(self, tmp_path, monkeypatch):
+        """Hooks run with GIT_DIR=.git, which breaks any git call made from a
+        subfolder. Getting this wrong drops committed config on every checkout."""
+        git = self._repo(tmp_path)
+        f = tmp_path / "envs" / "dev.tfvars"
+        f.parent.mkdir()
+        f.write_text("region = us")
+        git("add", ".")
+        git("commit", "-qm", "x")
+        monkeypatch.setenv("GIT_DIR", ".git")
+        monkeypatch.setenv("GIT_INDEX_FILE", ".git/index")
+        assert should_skip(f) is False
+
+    @pytest.mark.parametrize("name", ["secrets.py", "secret_manager.go", "environment.md"])
+    def test_code_and_docs_about_secrets_are_kept(self, tmp_path, name):
+        f = tmp_path / name
+        f.write_text("x = 1")
         assert should_skip(f) is False
 
 
