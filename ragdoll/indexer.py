@@ -32,7 +32,7 @@ import git
 from .chunker import chunk_file, clear_caches, is_undecided, should_skip, MAX_FILE_SIZE, SKIP_DIRS
 from .embedder import Embedder, _MAX_BATCH_COUNT
 from .search import pack_vector
-from .store import VectorStore
+from .store import MEMORY_REPO, VectorStore
 
 logger = logging.getLogger(__name__)
 
@@ -289,6 +289,16 @@ def _canonical_path(p: Path) -> Path:
         entries = _real_case_dir(cur)
         cur = cur / entries.get(part.lower(), part)
     return cur
+
+
+def repo_filter(repo: Optional[str]) -> Optional[str]:
+    """Turn a repo as typed (`.`, `~/x`, trailing slash) into the form stored in the DB."""
+    if not repo:
+        return None
+    if repo == MEMORY_REPO:
+        return repo
+    p = Path(repo).expanduser()
+    return str(_canonical_path(p)) if p.exists() else str(p)
 
 
 @lru_cache(maxsize=128)

@@ -23,6 +23,8 @@ from typing import Optional
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
+from .indexer import repo_filter
+
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="RAGdoll", version="0.1.0")
@@ -72,7 +74,7 @@ async def search(req: SearchRequest):
         query_vector=vec,
         query_text=req.query,       # <- was missing - hybrid degraded to vector-only
         top_k=req.top_k,
-        repo=req.repo,
+        repo=repo_filter(req.repo),
         mode=req.mode,
     )
     return SearchResponse(results=[r.model_dump() for r in results])

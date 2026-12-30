@@ -661,6 +661,9 @@ def search(
         console.print("[red]--mode must be one of: hybrid, vector, bm25[/red]")
         raise typer.Exit(1)
 
+    from .indexer import repo_filter
+    repo = repo_filter(repo)
+
     results = None
     # Prefer a running daemon: its model is already warm, so we skip a ~500 MB
     # cold load (faster, and no second model in RAM). The daemon API has no
@@ -723,12 +726,12 @@ def explain(
       bm25_rank  - position in pure BM25 keyword search
       rrf        - final Reciprocal Rank Fusion score (higher = better)
     """
-    from .indexer import _index_lock, LockBusy
+    from .indexer import _index_lock, LockBusy, repo_filter
     store, embedder, _ = _build_stack(db)
     try:
         with _index_lock(purpose="search"):
             vec = embedder.embed_query(query)
-            rows = store.explain(vec, query, top_k=top_k, repo=repo)
+            rows = store.explain(vec, query, top_k=top_k, repo=repo_filter(repo))
     except LockBusy as e:
         console.print(f"[yellow]{e}[/yellow]")
         raise typer.Exit(1)
@@ -1044,6 +1047,9 @@ def context(
     if mode not in ("hybrid", "vector", "bm25"):
         console.print("[red]--mode must be one of: hybrid, vector, bm25[/red]")
         raise typer.Exit(1)
+
+    from .indexer import repo_filter
+    repo = repo_filter(repo)
 
     # Fetch generously - we'll trim to budget. Prefer the warm daemon, else
     # embed locally under the single-inference lock.

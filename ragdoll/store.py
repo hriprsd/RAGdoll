@@ -634,24 +634,50 @@ class VectorStore:
             return self._bm25_search(query_text, top_k, repo, include_memories)
         return self._hybrid_search(query_vector, query_text, top_k, repo, include_memories)
 
+    @staticmethod
+    def _nearest(con: sqlite3.Connection, vector: list[float], k: int, repo: Optional[str]) -> list:
+        """(id, distance) of the k nearest chunks. The repo condition is part of
+        the KNN query: filtering its results would lose a repo that has no chunk
+        in the global top k."""
+        in_repo = "AND id IN (SELECT id FROM chunks WHERE repo = ?)" if repo else ""
+        return con.execute(f"""
+            SELECT id, distance
+            FROM   vec_chunks
+            WHERE  vector MATCH ?
+            AND    k = ?
+            {in_repo}
+            ORDER  BY distance
+        """, (_pack_vector(vector), k, *([repo] if repo else []))).fetchall()
+
+    @staticmethod
+    def _keyword_matches(con: sqlite3.Connection, fts_query: str, k: int, repo: Optional[str]) -> list:
+        """(id, rank) of the k best keyword matches, best first."""
+        in_repo = "AND id IN (SELECT id FROM chunks WHERE repo = ?)" if repo else ""
+        return con.execute(f"""
+            SELECT id, rank
+            FROM   fts_chunks
+            WHERE  fts_chunks MATCH ?
+            {in_repo}
+            ORDER  BY rank
+            LIMIT  ?
+        """, (fts_query, *([repo] if repo else []), k)).fetchall()
+
+    @staticmethod
+    def _rows_by_id(con: sqlite3.Connection, ids: list[str]) -> dict[str, sqlite3.Row]:
+        return {
+            r["id"]: r for r in con.execute(
+                f"SELECT * FROM chunks WHERE id IN ({_marks(ids)})", ids
+            ).fetchall()
+        }
+
     def _vector_search(
         self, query_vector: list[float], top_k: int, repo: Optional[str], include_memories: bool
     ) -> list[SearchResult]:
-        fetch_k = top_k * 5 if (repo or not include_memories) else top_k
+        fetch_k = top_k if include_memories else top_k * 5
         with self._conn() as con:
-            rows = con.execute("""
-                SELECT c.content, c.source_path, c.repo, c.language,
-                       c.start_line, c.end_line, v.distance AS score
-                FROM (
-                    SELECT id, distance
-                    FROM   vec_chunks
-                    WHERE  vector MATCH ?
-                    AND    k = ?
-                ) v
-                JOIN chunks c ON c.id = v.id
-                ORDER BY v.distance
-            """, (_pack_vector(query_vector), fetch_k)).fetchall()
-        return self._filter_and_limit(rows, top_k, repo, include_memories, score_key="score")
+            hits = self._nearest(con, query_vector, fetch_k, repo)
+            meta = self._rows_by_id(con, [h[0] for h in hits])
+        return self._to_results([(h[0], h[1]) for h in hits], meta, top_k, include_memories)
 
     def _bm25_search(
         self, query_text: str, top_k: int, repo: Optional[str], include_memories: bool
@@ -659,19 +685,11 @@ class VectorStore:
         fts_query = _build_fts_query(query_text)
         if not fts_query:
             return []
-        fetch_k = top_k * 5 if (repo or not include_memories) else top_k
+        fetch_k = top_k if include_memories else top_k * 5
         with self._conn() as con:
-            rows = con.execute("""
-                SELECT c.content, c.source_path, c.repo, c.language,
-                       c.start_line, c.end_line,
-                       -fts.rank AS score
-                FROM fts_chunks fts
-                JOIN chunks c ON c.id = fts.id
-                WHERE fts_chunks MATCH ?
-                ORDER BY fts.rank
-                LIMIT ?
-            """, (fts_query, fetch_k)).fetchall()
-        return self._filter_and_limit(rows, top_k, repo, include_memories, score_key="score")
+            hits = self._keyword_matches(con, fts_query, fetch_k, repo)
+            meta = self._rows_by_id(con, [h[0] for h in hits])
+        return self._to_results([(h[0], -h[1]) for h in hits], meta, top_k, include_memories)
 
     def _hybrid_search(
         self,
@@ -685,27 +703,13 @@ class VectorStore:
         fetch_k = top_k * 5
 
         with self._conn() as con:
-            # Vector results
-            vec_rows = con.execute("""
-                SELECT id, distance
-                FROM   vec_chunks
-                WHERE  vector MATCH ?
-                AND    k = ?
-                ORDER  BY distance
-            """, (_pack_vector(query_vector), fetch_k)).fetchall()
+            vec_rows = self._nearest(con, query_vector, fetch_k, repo)
 
-            # BM25 results
             fts_query = _build_fts_query(query_text)
             bm25_rows = []
             if fts_query:
                 try:
-                    bm25_rows = con.execute("""
-                        SELECT id, rank
-                        FROM   fts_chunks
-                        WHERE  fts_chunks MATCH ?
-                        ORDER  BY rank
-                        LIMIT  ?
-                    """, (fts_query, fetch_k)).fetchall()
+                    bm25_rows = self._keyword_matches(con, fts_query, fetch_k, repo)
                 except sqlite3.OperationalError:
                     # Malformed FTS query - degrade gracefully to vector-only
                     logger.debug(f"FTS query failed for '{fts_query}', using vector only")
@@ -720,43 +724,21 @@ class VectorStore:
             if not rrf_scores:
                 return []
             candidate_ids = sorted(rrf_scores, key=rrf_scores.__getitem__, reverse=True)[:fetch_k]
-            placeholders = ",".join("?" * len(candidate_ids))
-            meta = {
-                r["id"]: r for r in con.execute(
-                    f"SELECT * FROM chunks WHERE id IN ({placeholders})", candidate_ids
-                ).fetchall()
-            }
+            meta = self._rows_by_id(con, candidate_ids)
 
-        results: list[SearchResult] = []
-        for chunk_id in candidate_ids:
-            if chunk_id not in meta:
-                continue
-            r = meta[chunk_id]
-            if repo and r["repo"] != repo:
-                continue
-            if not include_memories and r["repo"] == MEMORY_REPO:
-                continue
-            results.append(SearchResult(
-                content=r["content"],
-                source_path=r["source_path"],
-                repo=r["repo"],
-                language=r["language"],
-                start_line=r["start_line"],
-                end_line=r["end_line"],
-                score=rrf_scores[chunk_id],
-            ))
-            if len(results) >= top_k:
-                break
-        return results
+        return self._to_results(
+            [(i, rrf_scores[i]) for i in candidate_ids], meta, top_k, include_memories
+        )
 
-    def _filter_and_limit(
-        self, rows, top_k: int, repo: Optional[str], include_memories: bool, score_key: str
+    @staticmethod
+    def _to_results(
+        scored: list[tuple[str, float]], meta: dict[str, sqlite3.Row], top_k: int,
+        include_memories: bool,
     ) -> list[SearchResult]:
         results: list[SearchResult] = []
-        for r in rows:
-            if repo and r["repo"] != repo:
-                continue
-            if not include_memories and r["repo"] == MEMORY_REPO:
+        for chunk_id, score in scored:
+            r = meta.get(chunk_id)
+            if r is None or (not include_memories and r["repo"] == MEMORY_REPO):
                 continue
             results.append(SearchResult(
                 content=r["content"],
@@ -765,7 +747,7 @@ class VectorStore:
                 language=r["language"],
                 start_line=r["start_line"],
                 end_line=r["end_line"],
-                score=float(r[score_key]),
+                score=float(score),
             ))
             if len(results) >= top_k:
                 break
@@ -785,27 +767,13 @@ class VectorStore:
         """
         fetch_k = top_k * 5
         with self._conn() as con:
-            vec_rows = con.execute(
-                """
-                SELECT id, distance FROM vec_chunks
-                WHERE vector MATCH ? AND k = ?
-                ORDER BY distance
-                """,
-                (_pack_vector(query_vector), fetch_k),
-            ).fetchall()
+            vec_rows = self._nearest(con, query_vector, fetch_k, repo)
 
             fts_query = _build_fts_query(query_text)
             bm25_rows = []
             if fts_query:
                 try:
-                    bm25_rows = con.execute(
-                        """
-                        SELECT id, rank FROM fts_chunks
-                        WHERE fts_chunks MATCH ?
-                        ORDER BY rank LIMIT ?
-                        """,
-                        (fts_query, fetch_k),
-                    ).fetchall()
+                    bm25_rows = self._keyword_matches(con, fts_query, fetch_k, repo)
                 except sqlite3.OperationalError:
                     pass
 
@@ -819,21 +787,13 @@ class VectorStore:
             if not rrf_scores:
                 return []
             top_ids = sorted(rrf_scores, key=rrf_scores.__getitem__, reverse=True)[:fetch_k]
-            placeholders = ",".join("?" * len(top_ids))
-            meta = {
-                r["id"]: r
-                for r in con.execute(
-                    f"SELECT * FROM chunks WHERE id IN ({placeholders})", top_ids
-                ).fetchall()
-            }
+            meta = self._rows_by_id(con, top_ids)
 
         out: list[dict] = []
         for cid in top_ids:
             if cid not in meta:
                 continue
             r = meta[cid]
-            if repo and r["repo"] != repo:
-                continue
             out.append({
                 "source_path": r["source_path"],
                 "language": r["language"],

@@ -39,6 +39,7 @@ from mcp.server.stdio import stdio_server
 from mcp.types import Tool, TextContent
 
 from .embedder import Embedder
+from .indexer import repo_filter
 from .store import VectorStore
 
 logger = logging.getLogger(__name__)
@@ -122,7 +123,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             query_vector=vec,
             query_text=query,
             top_k=int(arguments.get("top_k", 8)),
-            repo=arguments.get("repo"),
+            repo=repo_filter(arguments.get("repo")),
             mode=arguments.get("mode", "hybrid"),
         )
     except Exception as exc:
